@@ -1,0 +1,1415 @@
+From 796c4ce195cee0814ac92e5a19fc2ecfa79dae69 Mon Sep 17 00:00:00 2001
+From: soumah <soumah@adobe.com>
+Date: Fri, 22 Aug 2025 12:37:38 -0500
+Subject: [PATCH] ACP2E-4138: Attacker could use POST request using REST API
+ and can send RCE payload
+
+---
+ .../CustomOptions/CustomOptionProcessor.php   |  97 ++++-
+ .../Type/File/ImageContentProcessor.php       | 163 ++++++++
+ .../CustomOptionProcessorTest.php             |   8 +-
+ vendor/magento/module-catalog/etc/di.xml           |   6 +
+ .../Item/CartItemCustomOptionsValidator.php   |  63 +++
+ .../Quote/Item/CartItemValidatorChain.php     |  45 ++
+ .../Quote/Item/CartItemValidatorInterface.php |  24 ++
+ .../Quote/Item/CartItemValidatorResult.php    |  38 ++
+ .../Item/CartItemValidatorResultInterface.php |  21 +
+ .../Quote/Model/Quote/Item/Repository.php     |  21 +-
+ .../Unit/Model/Quote/Item/RepositoryTest.php  |  11 +-
+ vendor/magento/module-quote/etc/di.xml             |   4 +
+ vendor/magento/module-quote/etc/webapi_rest/di.xml |   8 +
+ vendor/magento/module-quote/etc/webapi_soap/di.xml |  12 +-
+ app/etc/di.xml                                |   1 +
+ .../Quote/Api/GuestCartItemRepositoryTest.php | 384 +++++++++++++++++-
+ .../Api/ImageContentUploaderInterface.php     |  58 +++
+ .../Magento/Framework/Api/ImageProcessor.php  |  72 +++-
+ 18 files changed, 997 insertions(+), 39 deletions(-)
+ create mode 100644 vendor/magento/module-catalog/Model/Product/Option/Type/File/ImageContentProcessor.php
+ create mode 100644 vendor/magento/module-quote/Model/Quote/Item/CartItemCustomOptionsValidator.php
+ create mode 100644 vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorChain.php
+ create mode 100644 vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorInterface.php
+ create mode 100644 vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResult.php
+ create mode 100644 vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResultInterface.php
+ create mode 100644 vendor/magento/framework/Api/ImageContentUploaderInterface.php
+
+diff --git a/vendor/magento/module-catalog/Model/CustomOptions/CustomOptionProcessor.php b/vendor/magento/module-catalog/Model/CustomOptions/CustomOptionProcessor.php
+index b2c91fccd941..6d2737ce95f8 100644
+--- a/vendor/magento/module-catalog/Model/CustomOptions/CustomOptionProcessor.php
++++ b/vendor/magento/module-catalog/Model/CustomOptions/CustomOptionProcessor.php
+@@ -3,14 +3,23 @@
+  * Copyright 2015 Adobe
+  * All Rights Reserved.
+  */
++
+ namespace Magento\Catalog\Model\CustomOptions;
+ 
++use Magento\Catalog\Api\Data\CustomOptionInterface;
++use Magento\Catalog\Api\Data\ProductCustomOptionInterface;
++use Magento\Catalog\Api\ProductRepositoryInterface;
++use Magento\Catalog\Model\Product\Option\Type\File\ImageContentProcessor;
+ use Magento\Framework\DataObject;
++use Magento\Framework\Exception\NoSuchEntityException;
+ use Magento\Quote\Api\Data\CartItemInterface;
+ use Magento\Quote\Model\Quote\Item\CartItemProcessorInterface;
+ use Magento\Quote\Api\Data\ProductOptionExtensionFactory;
+ use Magento\Quote\Model\Quote\ProductOptionFactory;
+ 
++/**
++ * @SuppressWarnings(PHPMD.CouplingBetweenObjects)
++ */
+ class CustomOptionProcessor implements CartItemProcessorInterface
+ {
+     /**
+@@ -45,19 +54,33 @@ class CustomOptionProcessor implements CartItemProcessorInterface
+      */
+     private $serializer;
+ 
++    /**
++     * @var ProductRepositoryInterface
++     */
++    private $productRepository;
++
++    /**
++     * @var ImageContentProcessor
++     */
++    private $imageContentProcessor;
++
+     /**
+      * @param DataObject\Factory $objectFactory
+      * @param ProductOptionFactory $productOptionFactory
+      * @param ProductOptionExtensionFactory $extensionFactory
+      * @param CustomOptionFactory $customOptionFactory
+      * @param \Magento\Framework\Serialize\Serializer\Json|null $serializer
++     * @param ProductRepositoryInterface|null $productRepository
++     * @param ImageContentProcessor|null $imageContentProcessor
+      */
+     public function __construct(
+         \Magento\Framework\DataObject\Factory $objectFactory,
+         \Magento\Quote\Model\Quote\ProductOptionFactory $productOptionFactory,
+         \Magento\Quote\Api\Data\ProductOptionExtensionFactory $extensionFactory,
+         \Magento\Catalog\Model\CustomOptions\CustomOptionFactory $customOptionFactory,
+-        ?\Magento\Framework\Serialize\Serializer\Json $serializer = null
++        ?\Magento\Framework\Serialize\Serializer\Json $serializer = null,
++        ?ProductRepositoryInterface $productRepository = null,
++        ?ImageContentProcessor $imageContentProcessor = null
+     ) {
+         $this->objectFactory = $objectFactory;
+         $this->productOptionFactory = $productOptionFactory;
+@@ -65,6 +88,12 @@ public function __construct(
+         $this->customOptionFactory = $customOptionFactory;
+         $this->serializer = $serializer ?: \Magento\Framework\App\ObjectManager::getInstance()
+             ->get(\Magento\Framework\Serialize\Serializer\Json::class);
++        $this->productRepository = $productRepository
++            ?: \Magento\Framework\App\ObjectManager::getInstance()
++                ->get(ProductRepositoryInterface::class);
++        $this->imageContentProcessor = $imageContentProcessor
++            ?: \Magento\Framework\App\ObjectManager::getInstance()
++                ->get(ImageContentProcessor::class);
+     }
+ 
+     /**
+@@ -72,14 +101,16 @@ public function __construct(
+      */
+     public function convertToBuyRequest(CartItemInterface $cartItem)
+     {
+-        if ($cartItem->getProductOption()
+-            && $cartItem->getProductOption()->getExtensionAttributes()
+-            && $cartItem->getProductOption()->getExtensionAttributes()->getCustomOptions()) {
++        if ($cartItem->getProductOption()?->getExtensionAttributes()?->getCustomOptions()) {
+             $customOptions = $cartItem->getProductOption()->getExtensionAttributes()->getCustomOptions();
+-            if (!empty($customOptions) && is_array($customOptions)) {
++            if (!empty($customOptions)) {
+                 $requestData = [];
++                $productOptions = $this->getProductCustomOptions($cartItem);
+                 foreach ($customOptions as $option) {
+-                    $requestData['options'][$option->getOptionId()] = $option->getOptionValue();
++                    $requestData['options'][$option->getOptionId()] = $this->getCustomOptionValue(
++                        $option,
++                        $productOptions[$option->getOptionId()] ?? null
++                    );
+                 }
+                 return $this->objectFactory->create($requestData);
+             }
+@@ -99,7 +130,6 @@ public function processOptions(CartItemInterface $cartItem)
+                 ? $cartItem->getProductOption()
+                 : $this->productOptionFactory->create();
+ 
+-            /** @var  \Magento\Quote\Api\Data\ProductOptionExtensionInterface $extensibleAttribute */
+             $extensibleAttribute = $productOption->getExtensionAttributes()
+                 ? $productOption->getExtensionAttributes()
+                 : $this->extensionFactory->create();
+@@ -136,7 +166,7 @@ protected function getOptions(CartItemInterface $cartItem)
+     protected function updateOptionsValues(array &$options)
+     {
+         foreach ($options as $optionId => &$optionValue) {
+-            /** @var \Magento\Catalog\Model\CustomOptions\CustomOption $option */
++            /** @var CustomOption $option */
+             $option = $this->customOptionFactory->create();
+             $option->setOptionId($optionId);
+             if (is_array($optionValue)) {
+@@ -204,4 +234,55 @@ private function getUrlBuilder()
+         }
+         return $this->urlBuilder;
+     }
++
++    /**
++     * Get Product Options
++     *
++     * @param CartItemInterface $cartItem
++     * @return ProductCustomOptionInterface[]
++     */
++    private function getProductCustomOptions(CartItemInterface $cartItem): array
++    {
++        try {
++            $product = $this->productRepository->get($cartItem->getSku());
++        } catch (NoSuchEntityException) {
++            $product = null;
++        }
++
++        $options = [];
++        foreach ($product?->getHasOptions() ? $product->getOptions() : [] as $option) {
++            $options[$option->getOptionId()] = $option;
++        }
++        return $options;
++    }
++
++    /**
++     * Get custom option value depending on the type of custom option
++     *
++     * @param CustomOptionInterface $customOption
++     * @param ProductCustomOptionInterface|null $productCustomOption
++     * @return string|array|null
++     */
++    private function getCustomOptionValue(
++        CustomOptionInterface $customOption,
++        ?ProductCustomOptionInterface $productCustomOption = null
++    ): mixed {
++        if ($customOption->getExtensionAttributes()?->getFileInfo()) {
++            if ($productCustomOption
++                && $productCustomOption->getType() === ProductCustomOptionInterface::OPTION_TYPE_FILE
++            ) {
++                return $this->imageContentProcessor->process(
++                    $customOption->getExtensionAttributes()->getFileInfo(),
++                    $productCustomOption
++                );
++            } elseif ($customOption instanceof CustomOption) {
++                // Check if the custom option is an instance of CustomOption for backward compatibility
++                // Bypass CustomOption::getOptionValue as the current implementation would process the file
++                // even if it is not a file option.
++                return $customOption->getData(CustomOptionInterface::OPTION_VALUE);
++            }
++        }
++
++        return $customOption->getOptionValue();
++    }
+ }
+diff --git a/vendor/magento/module-catalog/Model/Product/Option/Type/File/ImageContentProcessor.php b/vendor/magento/module-catalog/Model/Product/Option/Type/File/ImageContentProcessor.php
+new file mode 100644
+index 000000000000..7093bfd34a40
+--- /dev/null
++++ b/vendor/magento/module-catalog/Model/Product/Option/Type/File/ImageContentProcessor.php
+@@ -0,0 +1,163 @@
++<?php
++/**
++ * Copyright 2025 Adobe
++ * All Rights Reserved.
++ */
++
++declare(strict_types=1);
++
++namespace Magento\Catalog\Model\Product\Option\Type\File;
++
++use Magento\Catalog\Model\Product\Option;
++use Magento\Framework\Api\Data\ImageContentInterface;
++use Magento\Framework\Api\ImageContentUploaderInterface;
++use Magento\Framework\App\Config\ScopeConfigInterface;
++use Magento\Framework\App\Filesystem\DirectoryList;
++use Magento\Framework\Exception\LocalizedException;
++use Magento\Framework\File\Size;
++use Magento\Framework\Filesystem;
++use Magento\Framework\Filesystem\Io\File as IoFile;
++use Magento\Framework\Image\Factory;
++use Magento\Framework\Validator\ValidatorChainFactory;
++use Magento\MediaStorage\Model\File\Validator\NotProtectedExtension;
++
++class ImageContentProcessor extends Validator
++{
++    private const QUOTE_PATH = 'custom_options/quote';
++    private const ORDER_PATH = 'custom_options/order';
++
++    /**
++     * @param ScopeConfigInterface $scopeConfig
++     * @param Size $fileSize
++     * @param Filesystem $filesystem
++     * @param NotProtectedExtension $extensionValidator
++     * @param ImageContentUploaderInterface $uploader
++     * @param ValidatorChainFactory $validatorChainFactory
++     * @param Factory $imageFactory
++     * @param IoFile $ioFile
++     * @param string $quotePath
++     * @param string $orderPath
++     * @SuppressWarnings(PHPMD.ExcessiveParameterList)
++     */
++    public function __construct(
++        ScopeConfigInterface $scopeConfig,
++        Size $fileSize,
++        private readonly Filesystem $filesystem,
++        private readonly NotProtectedExtension $extensionValidator,
++        private readonly ImageContentUploaderInterface $uploader,
++        private readonly ValidatorChainFactory $validatorChainFactory,
++        private readonly Factory $imageFactory,
++        private readonly IoFile $ioFile,
++        private readonly string $quotePath = self::QUOTE_PATH,
++        private readonly string $orderPath = self::ORDER_PATH
++    ) {
++        parent::__construct($scopeConfig, $filesystem, $fileSize);
++    }
++
++    /**
++     * Process image content for product option and return file information
++     *
++     * @param ImageContentInterface $imageContent
++     * @param Option $option
++     * @return array|null
++     * @throws LocalizedException
++     */
++    public function process(ImageContentInterface $imageContent, Option $option): ?array
++    {
++        if (!$imageContent->getBase64EncodedData()) {
++            return null;
++        }
++        $this->validateBeforeSaveToTmp($imageContent, $option);
++
++        $tmpFilename = $this->uploader->saveToTmpDir($imageContent);
++        $validatorChain = $this->validatorChainFactory->create();
++        $validatorChain = $this->buildImageValidator($validatorChain, $option);
++
++        $tmpDirectory = $this->filesystem->getDirectoryRead(DirectoryList::SYS_TMP);
++        if ($validatorChain->isValid($tmpDirectory->getAbsolutePath($tmpFilename))) {
++            $size = $tmpDirectory->stat($tmpFilename)['size'];
++            if (!$size) {
++                throw new LocalizedException(__('The file is empty. Select another file and try again.'));
++            }
++            $imageInstance = $this->imageFactory->create($tmpDirectory->getAbsolutePath($tmpFilename));
++            $width = $imageInstance->getOriginalWidth();
++            $height = $imageInstance->getOriginalHeight();
++
++            $fileHash = hash('sha256', $tmpDirectory->readFile($tmpFilename));
++            $mediaDirectory = $this->filesystem->getDirectoryWrite(DirectoryList::MEDIA);
++            $filePath = $this->uploader->moveFromTmpDir(
++                $imageContent,
++                $tmpFilename,
++                $mediaDirectory,
++                $this->quotePath
++            );
++            $fileFullPath = $mediaDirectory->getAbsolutePath($this->quotePath . $filePath);
++
++            return [
++                'type' => $imageContent->getType(),
++                'title' => $imageContent->getName(),
++                'quote_path' => $this->quotePath . $filePath,
++                'order_path' => $this->orderPath . $filePath,
++                'fullpath' => $fileFullPath,
++                'size' => $size,
++                'width' => $width,
++                'height' => $height,
++                'secret_key' => substr($fileHash, 0, 20),
++            ];
++        } elseif ($validatorChain->getMessages()) {
++            $errors = $this->getValidatorErrors(
++                array_keys($validatorChain->getMessages()),
++                [
++                    'title' => $imageContent->getName(),
++                    'name' => $imageContent->getName(),
++                    'tmp_name' => $tmpDirectory->getAbsolutePath($tmpFilename),
++                    'type' => $imageContent->getType(),
++                    'size' => 0,
++                ],
++                $option
++            );
++
++            if (count($errors) > 0) {
++                throw new LocalizedException(__(implode("\n", $errors)));
++            }
++        }
++
++        return null;
++    }
++
++    /**
++     * Get extension based on filename
++     *
++     * @param string $filename
++     * @return string|null
++     */
++    private function getFileExtension(string $filename): ?string
++    {
++        $pathInfo = $this->ioFile->getPathInfo($filename);
++
++        if (!isset($pathInfo['extension'])) {
++            return null;
++        }
++        return $pathInfo['extension'];
++    }
++
++    /**
++     * Validate image content before saving to temporary directory
++     *
++     * @param ImageContentInterface $imageContent
++     * @param Option $option
++     * @return void
++     * @throws LocalizedException
++     */
++    private function validateBeforeSaveToTmp(ImageContentInterface $imageContent, Option $option): void
++    {
++        $extension = $this->getFileExtension($imageContent->getName() ?: '');
++        if ($extension !== null && (!$extension || !$this->extensionValidator->isValid($extension))) {
++            throw new LocalizedException(__(
++                "The file '%1' for '%2' has an invalid extension.",
++                $imageContent->getName(),
++                $option->getTitle()
++            ));
++        }
++    }
++}
+diff --git a/vendor/magento/module-catalog/Test/Unit/Model/CustomOptions/CustomOptionProcessorTest.php b/vendor/magento/module-catalog/Test/Unit/Model/CustomOptions/CustomOptionProcessorTest.php
+index c8be47fb5b0e..c9e74c3fa20e 100644
+--- a/vendor/magento/module-catalog/Test/Unit/Model/CustomOptions/CustomOptionProcessorTest.php
++++ b/vendor/magento/module-catalog/Test/Unit/Model/CustomOptions/CustomOptionProcessorTest.php
+@@ -8,9 +8,11 @@
+ namespace Magento\Catalog\Test\Unit\Model\CustomOptions;
+ 
+ use Magento\Catalog\Api\Data\CustomOptionInterface;
++use Magento\Catalog\Api\ProductRepositoryInterface;
+ use Magento\Catalog\Model\CustomOptions\CustomOption;
+ use Magento\Catalog\Model\CustomOptions\CustomOptionFactory;
+ use Magento\Catalog\Model\CustomOptions\CustomOptionProcessor;
++use Magento\Catalog\Model\Product\Option\Type\File\ImageContentProcessor;
+ use Magento\Framework\DataObject;
+ use Magento\Framework\DataObject\Factory;
+ use Magento\Framework\Serialize\Serializer\Json;
+@@ -118,7 +120,9 @@ protected function setUp(): void
+             $this->productOptionFactory,
+             $this->extensionFactory,
+             $this->customOptionFactory,
+-            $this->serializer
++            $this->serializer,
++            $this->createMock(ProductRepositoryInterface::class),
++            $this->createMock(ImageContentProcessor::class)
+         );
+     }
+ 
+@@ -138,7 +142,7 @@ public function testConvertToBuyRequest()
+         $this->extensibleAttribute->expects($this->atLeastOnce())
+             ->method('getCustomOptions')
+             ->willReturn([$this->customOption]);
+-        $this->customOption->expects($this->once())
++        $this->customOption->expects($this->any())
+             ->method('getOptionId')
+             ->willReturn($optionId);
+         $this->customOption->expects($this->once())
+diff --git a/vendor/magento/module-catalog/etc/di.xml b/vendor/magento/module-catalog/etc/di.xml
+index f7646b28b846..e5ff924a414e 100644
+--- a/vendor/magento/module-catalog/etc/di.xml
++++ b/vendor/magento/module-catalog/etc/di.xml
+@@ -1398,4 +1398,10 @@
+             <argument name="attributeSetFactory" xsi:type="object">Magento\Catalog\Virtual\Product\Attribute\SetFactory</argument>
+         </arguments>
+     </type>
++    <type name="Magento\Catalog\Model\CustomOptions\CustomOptionProcessor">
++        <arguments>
++            <argument name="imageContentProcessor" xsi:type="object">Magento\Catalog\Model\Product\Option\Type\File\ImageContentProcessor\Proxy</argument>
++            <argument name="productRepository" xsi:type="object">Magento\Catalog\Api\ProductRepositoryInterface\Proxy</argument>
++        </arguments>
++    </type>
+ </config>
+diff --git a/vendor/magento/module-quote/Model/Quote/Item/CartItemCustomOptionsValidator.php b/vendor/magento/module-quote/Model/Quote/Item/CartItemCustomOptionsValidator.php
+new file mode 100644
+index 000000000000..e1206ae475cb
+--- /dev/null
++++ b/vendor/magento/module-quote/Model/Quote/Item/CartItemCustomOptionsValidator.php
+@@ -0,0 +1,63 @@
++<?php
++/**
++ * Copyright 2025 Adobe
++ * All Rights Reserved.
++ */
++
++declare(strict_types=1);
++
++namespace Magento\Quote\Model\Quote\Item;
++
++use Magento\Catalog\Api\ProductRepositoryInterface;
++use Magento\Framework\Exception\NoSuchEntityException;
++use Magento\Framework\Phrase;
++use Magento\Quote\Api\Data\CartInterface;
++use Magento\Quote\Api\Data\CartItemInterface;
++
++class CartItemCustomOptionsValidator implements CartItemValidatorInterface
++{
++    /**
++     * @param ProductRepositoryInterface $productRepository
++     * @param CartItemValidatorResultInterfaceFactory $cartItemValidatorResultFactory
++     */
++    public function __construct(
++        private readonly ProductRepositoryInterface $productRepository,
++        private readonly CartItemValidatorResultInterfaceFactory $cartItemValidatorResultFactory
++    ) {
++    }
++
++    /**
++     * @inheritDoc
++     */
++    public function validate(CartInterface $cart, CartItemInterface $cartItem): CartItemValidatorResultInterface
++    {
++        $errors = [];
++        if (is_array($cartItem?->getProductOption()?->getExtensionAttributes()?->getCustomOptions())) {
++            $customOptions = $cartItem->getProductOption()->getExtensionAttributes()->getCustomOptions();
++            $productOptions = [];
++            try {
++                $product = $this->productRepository->get($cartItem->getSku(), false, $cart->getStoreId());
++            } catch (NoSuchEntityException) {
++                $product = null;
++            }
++
++            foreach ($product?->getHasOptions() ? $product->getOptions() : [] as $option) {
++                $productOptions[$option->getOptionId()] = $option;
++            }
++
++            foreach ($customOptions as $option) {
++                if (!isset($productOptions[$option->getOptionId()])) {
++                    $errors[] = new Phrase(
++                        'No such entity with %fieldName = %fieldValue',
++                        [
++                            'fieldName' => 'option_id',
++                            'fieldValue' => $option->getOptionId()
++                        ]
++                    );
++                }
++            }
++        }
++
++        return $this->cartItemValidatorResultFactory->create(['errors' => $errors]);
++    }
++}
+diff --git a/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorChain.php b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorChain.php
+new file mode 100644
+index 000000000000..73a9ea2963b9
+--- /dev/null
++++ b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorChain.php
+@@ -0,0 +1,45 @@
++<?php
++/**
++ * Copyright 2025 Adobe
++ * All Rights Reserved.
++ */
++
++declare(strict_types=1);
++
++namespace Magento\Quote\Model\Quote\Item;
++
++use Magento\Quote\Api\Data\CartInterface;
++use Magento\Quote\Api\Data\CartItemInterface;
++
++class CartItemValidatorChain implements CartItemValidatorInterface
++{
++    /**
++     * @param CartItemValidatorResultInterfaceFactory $cartItemValidatorResultFactory
++     * @param CartItemValidatorInterface[] $validators
++     * @param bool $breakChainOnFailure
++     */
++    public function __construct(
++        private readonly CartItemValidatorResultInterfaceFactory $cartItemValidatorResultFactory,
++        private readonly array $validators = [],
++        private readonly bool $breakChainOnFailure = false
++    ) {
++        // Ensure that all validators are instances of CartItemValidatorInterface
++        array_map(fn (CartItemValidatorInterface $validator) => $validator, $this->validators);
++    }
++
++    /**
++     * @inheritDoc
++     */
++    public function validate(CartInterface $cart, CartItemInterface $cartItem): CartItemValidatorResultInterface
++    {
++        $errors = [];
++        foreach ($this->validators as $validator) {
++            $errors = [...$errors, ...$validator->validate($cart, $cartItem)->getErrors()];
++            if ($this->breakChainOnFailure && !empty($errors)) {
++                break;
++            }
++        }
++
++        return $this->cartItemValidatorResultFactory->create(['errors' => $errors]);
++    }
++}
+diff --git a/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorInterface.php b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorInterface.php
+new file mode 100644
+index 000000000000..6b60a13596f0
+--- /dev/null
++++ b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorInterface.php
+@@ -0,0 +1,24 @@
++<?php
++/**
++ * Copyright 2025 Adobe
++ * All Rights Reserved.
++ */
++
++declare(strict_types=1);
++
++namespace Magento\Quote\Model\Quote\Item;
++
++use Magento\Quote\Api\Data\CartInterface;
++use Magento\Quote\Api\Data\CartItemInterface;
++
++interface CartItemValidatorInterface
++{
++    /**
++     * Validate cart item against the cart.
++     *
++     * @param CartInterface $cart
++     * @param CartItemInterface $cartItem
++     * @return CartItemValidatorResultInterface
++     */
++    public function validate(CartInterface $cart, CartItemInterface $cartItem): CartItemValidatorResultInterface;
++}
+diff --git a/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResult.php b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResult.php
+new file mode 100644
+index 000000000000..39eeafbe8b7d
+--- /dev/null
++++ b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResult.php
+@@ -0,0 +1,38 @@
++<?php
++/**
++ * Copyright 2025 Adobe
++ * All Rights Reserved.
++ */
++
++declare(strict_types=1);
++
++namespace Magento\Quote\Model\Quote\Item;
++
++use Magento\Framework\Phrase;
++
++class CartItemValidatorResult implements CartItemValidatorResultInterface
++{
++    /**
++     * @var Phrase[]
++     */
++    private readonly array $errors;
++
++    /**
++     * @param Phrase[]|string[] $errors
++     */
++    public function __construct(array $errors = [])
++    {
++        $this->errors = array_map(
++            static fn($error) => $error instanceof Phrase ? $error : new Phrase((string)$error),
++            $errors,
++        );
++    }
++
++    /**
++     * @inheritDoc
++     */
++    public function getErrors(): array
++    {
++        return $this->errors;
++    }
++}
+diff --git a/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResultInterface.php b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResultInterface.php
+new file mode 100644
+index 000000000000..c0807a81a56b
+--- /dev/null
++++ b/vendor/magento/module-quote/Model/Quote/Item/CartItemValidatorResultInterface.php
+@@ -0,0 +1,21 @@
++<?php
++/**
++ * Copyright 2025 Adobe
++ * All Rights Reserved.
++ */
++
++declare(strict_types=1);
++
++namespace Magento\Quote\Model\Quote\Item;
++
++use Magento\Framework\Phrase;
++
++interface CartItemValidatorResultInterface
++{
++    /**
++     * Get errors.
++     *
++     * @return Phrase[]
++     */
++    public function getErrors(): array;
++}
+diff --git a/vendor/magento/module-quote/Model/Quote/Item/Repository.php b/vendor/magento/module-quote/Model/Quote/Item/Repository.php
+index 4f7864db29a8..c5c5cb604aad 100644
+--- a/vendor/magento/module-quote/Model/Quote/Item/Repository.php
++++ b/vendor/magento/module-quote/Model/Quote/Item/Repository.php
+@@ -1,7 +1,7 @@
+ <?php
+ /**
+- * Copyright © Magento, Inc. All rights reserved.
+- * See COPYING.txt for license details.
++ * Copyright 2015 Adobe
++ * All Rights Reserved.
+  */
+ 
+ namespace Magento\Quote\Model\Quote\Item;
+@@ -56,6 +56,11 @@ class Repository implements CartItemRepositoryInterface
+      */
+     private ?QuoteMutexInterface $quoteMutex;
+ 
++    /**
++     * @var CartItemValidatorInterface|null
++     */
++    private ?CartItemValidatorInterface $cartItemValidator;
++
+     /**
+      * @param CartRepositoryInterface $quoteRepository
+      * @param ProductRepositoryInterface $productRepository
+@@ -63,6 +68,7 @@ class Repository implements CartItemRepositoryInterface
+      * @param CartItemOptionsProcessor $cartItemOptionsProcessor
+      * @param CartItemProcessorInterface[] $cartItemProcessors
+      * @param QuoteMutexInterface|null $quoteMutex
++     * @param CartItemValidatorInterface|null $cartItemValidator
+      */
+     public function __construct(
+         CartRepositoryInterface $quoteRepository,
+@@ -70,7 +76,8 @@ public function __construct(
+         CartItemInterfaceFactory $itemDataFactory,
+         CartItemOptionsProcessor $cartItemOptionsProcessor,
+         array $cartItemProcessors = [],
+-        ?QuoteMutexInterface $quoteMutex = null
++        ?QuoteMutexInterface $quoteMutex = null,
++        ?CartItemValidatorInterface $cartItemValidator = null
+     ) {
+         $this->quoteRepository = $quoteRepository;
+         $this->productRepository = $productRepository;
+@@ -78,6 +85,8 @@ public function __construct(
+         $this->cartItemOptionsProcessor = $cartItemOptionsProcessor;
+         $this->cartItemProcessors = $cartItemProcessors;
+         $this->quoteMutex = $quoteMutex ?: ObjectManager::getInstance()->get(QuoteMutexInterface::class);
++        $this->cartItemValidator = $cartItemValidator ?? ObjectManager::getInstance()
++            ->get(CartItemValidatorInterface::class);
+     }
+ 
+     /**
+@@ -136,6 +145,12 @@ private function saveItem(CartItemInterface $cartItem)
+         $quoteItems = $quote->getItems();
+         $quoteItems[] = $cartItem;
+         $quote->setItems($quoteItems);
++        $result = $this->cartItemValidator->validate($quote, $cartItem);
++        if ($result->getErrors()) {
++            throw new InputException(
++                __(join(PHP_EOL, $result->getErrors()))
++            );
++        }
+         $this->quoteRepository->save($quote);
+         $quote->collectTotals();
+ 
+diff --git a/vendor/magento/module-quote/Test/Unit/Model/Quote/Item/RepositoryTest.php b/vendor/magento/module-quote/Test/Unit/Model/Quote/Item/RepositoryTest.php
+index 046a9d154933..e5cd208295be 100644
+--- a/vendor/magento/module-quote/Test/Unit/Model/Quote/Item/RepositoryTest.php
++++ b/vendor/magento/module-quote/Test/Unit/Model/Quote/Item/RepositoryTest.php
+@@ -1,8 +1,7 @@
+ <?php
+ /**
+- *
+- * Copyright © Magento, Inc. All rights reserved.
+- * See COPYING.txt for license details.
++ * Copyright 2014 Adobe
++ * All Rights Reserved.
+  */
+ declare(strict_types=1);
+ 
+@@ -18,7 +17,9 @@
+ use Magento\Quote\Model\Quote\Address;
+ use Magento\Quote\Model\Quote\Item;
+ use Magento\Quote\Model\Quote\Item\CartItemOptionsProcessor;
++use Magento\Quote\Model\Quote\Item\CartItemValidatorInterface;
+ use Magento\Quote\Model\Quote\Item\Repository;
++use Magento\Quote\Model\QuoteMutexInterface;
+ use PHPUnit\Framework\MockObject\MockObject;
+ use PHPUnit\Framework\TestCase;
+ 
+@@ -111,7 +112,9 @@ protected function setUp(): void
+             $this->productRepositoryMock,
+             $this->itemDataFactoryMock,
+             $this->optionsProcessorMock,
+-            ['custom_options' => $this->customOptionProcessor]
++            ['custom_options' => $this->customOptionProcessor],
++            $this->createMock(QuoteMutexInterface::class),
++            $this->createMock(CartItemValidatorInterface::class)
+         );
+     }
+ 
+diff --git a/vendor/magento/module-quote/etc/di.xml b/vendor/magento/module-quote/etc/di.xml
+index 52e375b1e357..0ee26087ec57 100644
+--- a/vendor/magento/module-quote/etc/di.xml
++++ b/vendor/magento/module-quote/etc/di.xml
+@@ -165,6 +165,7 @@
+     <type name="Magento\Quote\Model\Quote\Item\Repository">
+         <arguments>
+             <argument name="quoteMutex" xsi:type="object">Magento\Quote\Model\QuoteIdMutex</argument>
++            <argument name="cartItemValidator" xsi:type="object">Magento\Quote\Model\Quote\Item\CartItemValidatorChainOnSave</argument>
+         </arguments>
+     </type>
+     <preference for="Magento\Quote\Api\ErrorInterface" type="Magento\Quote\Model\Cart\Data\Error" />
+@@ -188,4 +189,7 @@
+     <type name="Magento\Quote\Api\CartRepositoryInterface">
+         <plugin name="quoteValidateOrderId" type="Magento\Quote\Plugin\ValidateQuoteOrigOrder"/>
+     </type>
++    <preference for="Magento\Quote\Model\Quote\Item\CartItemValidatorInterface" type="Magento\Quote\Model\Quote\Item\CartItemValidatorChain"/>
++    <preference for="Magento\Quote\Model\Quote\Item\CartItemValidatorResultInterface" type="Magento\Quote\Model\Quote\Item\CartItemValidatorResult"/>
++    <virtualType name="Magento\Quote\Model\Quote\Item\CartItemValidatorChainOnSave" type="Magento\Quote\Model\Quote\Item\CartItemValidatorChain"/>
+ </config>
+diff --git a/vendor/magento/module-quote/etc/webapi_rest/di.xml b/vendor/magento/module-quote/etc/webapi_rest/di.xml
+index 55ea966b5170..6ae14380600f 100644
+--- a/vendor/magento/module-quote/etc/webapi_rest/di.xml
++++ b/vendor/magento/module-quote/etc/webapi_rest/di.xml
+@@ -23,4 +23,12 @@
+     <type name="Magento\Quote\Model\QuoteValidator">
+         <plugin name="error_redirect_processor" type="Magento\Quote\Plugin\Webapi\Model\ErrorRedirectProcessor" />
+     </type>
++    <virtualType name="Magento\Quote\Model\Quote\Item\CartItemValidatorChainOnSave" type="Magento\Quote\Model\Quote\Item\CartItemValidatorChain">
++        <arguments>
++            <argument name="breakChainOnFailure" xsi:type="boolean">true</argument>
++            <argument name="validators" xsi:type="array">
++                <item name="cart_item_custom_options_validator" xsi:type="object">Magento\Quote\Model\Quote\Item\CartItemCustomOptionsValidator</item>
++            </argument>
++        </arguments>
++    </virtualType>
+ </config>
+diff --git a/vendor/magento/module-quote/etc/webapi_soap/di.xml b/vendor/magento/module-quote/etc/webapi_soap/di.xml
+index 4b7646b6e1ef..ab3fb971b194 100644
+--- a/vendor/magento/module-quote/etc/webapi_soap/di.xml
++++ b/vendor/magento/module-quote/etc/webapi_soap/di.xml
+@@ -1,8 +1,8 @@
+ <?xml version="1.0"?>
+ <!--
+ /**
+- * Copyright © Magento, Inc. All rights reserved.
+- * See COPYING.txt for license details.
++ * Copyright 2014 Adobe
++ * All Rights Reserved.
+  */
+ -->
+ <config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:ObjectManager/etc/config.xsd">
+@@ -16,4 +16,12 @@
+     <type name="Magento\Quote\Model\Quote">
+         <plugin name="updateQuoteStoreId" type="Magento\Quote\Model\Quote\Plugin\UpdateQuoteStoreId" />
+     </type>
++    <virtualType name="Magento\Quote\Model\Quote\Item\CartItemValidatorChainOnSave" type="Magento\Quote\Model\Quote\Item\CartItemValidatorChain">
++        <arguments>
++            <argument name="breakChainOnFailure" xsi:type="boolean">true</argument>
++            <argument name="validators" xsi:type="array">
++                <item name="cart_item_custom_options_validator" xsi:type="object">Magento\Quote\Model\Quote\Item\CartItemCustomOptionsValidator</item>
++            </argument>
++        </arguments>
++    </virtualType>
+ </config>
+diff --git a/app/etc/di.xml b/app/etc/di.xml
+index 4689a852578d..ea5de25790a7 100644
+--- a/app/etc/di.xml
++++ b/app/etc/di.xml
+@@ -156,6 +156,7 @@
+     <preference for="Magento\Framework\Api\Data\ImageContentInterface" type="Magento\Framework\Api\ImageContent" />
+     <preference for="Magento\Framework\Api\ImageContentValidatorInterface" type="Magento\Framework\Api\ImageContentValidator" />
+     <preference for="Magento\Framework\Api\ImageProcessorInterface" type="Magento\Framework\Api\ImageProcessor" />
++    <preference for="\Magento\Framework\Api\ImageContentUploaderInterface" type="Magento\Framework\Api\ImageProcessor" />
+     <preference for="Magento\Framework\Code\Reader\ClassReaderInterface" type="Magento\Framework\Code\Reader\ClassReader" />
+     <preference for="Magento\Framework\Stdlib\DateTime\DateTimeFormatterInterface" type="Magento\Framework\Stdlib\DateTime\DateTimeFormatter"/>
+     <preference for="Magento\Framework\Api\Search\SearchInterface" type="Magento\Framework\Search\Search"/>
+diff --git a/dev/tests/api-functional/testsuite/Magento/Quote/Api/GuestCartItemRepositoryTest.php b/dev/tests/api-functional/testsuite/Magento/Quote/Api/GuestCartItemRepositoryTest.php
+index 09e3a5038318..2c2e00f401a0 100644
+--- a/dev/tests/api-functional/testsuite/Magento/Quote/Api/GuestCartItemRepositoryTest.php
++++ b/dev/tests/api-functional/testsuite/Magento/Quote/Api/GuestCartItemRepositoryTest.php
+@@ -1,23 +1,34 @@
+ <?php
+ /**
+- * Copyright © Magento, Inc. All rights reserved.
+- * See COPYING.txt for license details.
++ * Copyright 2015 Adobe
++ * All Rights Reserved.
+  */
+ namespace Magento\Quote\Api;
+ 
++use Magento\Catalog\Api\Data\ProductCustomOptionInterface;
+ use Magento\Catalog\Model\Product;
++use Magento\Catalog\Test\Fixture\Product as ProductFixture;
+ use Magento\CatalogInventory\Api\StockRegistryInterface;
+ use Magento\CatalogInventory\Model\Stock;
++use Magento\Framework\Phrase;
++use Magento\Framework\Webapi\Rest\Request;
+ use Magento\Quote\Model\Quote;
+ use Magento\Quote\Model\QuoteIdMask;
+ use Magento\Quote\Model\QuoteIdMaskFactory;
++use Magento\Quote\Model\QuoteIdToMaskedQuoteIdInterface;
++use Magento\Quote\Test\Fixture\GuestCart as GuestCartFixture;
+ use Magento\Store\Model\StoreManagerInterface;
++use Magento\TestFramework\Fixture\DataFixture;
++use Magento\TestFramework\Fixture\DataFixtureStorageManager;
+ use Magento\TestFramework\Helper\Bootstrap;
+ use Magento\TestFramework\ObjectManager;
+ use Magento\TestFramework\TestCase\WebapiAbstract;
++use PHPUnit\Framework\Attributes\DataProvider;
+ 
+ /**
+  * Test for Magento\Quote\Api\GuestCartItemRepositoryInterface.
++ *
++ * @SuppressWarnings(PHPMD.CouplingBetweenObjects)
+  */
+ class GuestCartItemRepositoryTest extends WebapiAbstract
+ {
+@@ -342,6 +353,375 @@ public static function updateItemDataProvider(): array
+         ];
+     }
+ 
++    #[
++        DataProvider('addItemWithFileCustomOptionDataProvider'),
++        DataFixture(
++            ProductFixture::class,
++            [
++                'options' => [
++                    [
++                        'type' => ProductCustomOptionInterface::OPTION_TYPE_FILE,
++                        'title' => 'file_opt',
++                        'file_extension' => 'png, jpg, gif',
++                        'image_size_x' => 300,
++                        'image_size_y' => 300,
++                    ]
++                ]
++            ],
++            as: 'product1'
++        ),
++        DataFixture(
++            ProductFixture::class,
++            [
++                'options' => [
++                    [
++                        'type' => ProductCustomOptionInterface::OPTION_TYPE_FILE,
++                        'title' => 'file_opt',
++                        'file_extension' => 'png, jpg, gif',
++                        'image_size_x' => 300,
++                        'image_size_y' => 300,
++                        'is_require' => false,
++                    ]
++                ]
++            ],
++            as: 'product2'
++        ),
++        DataFixture(GuestCartFixture::class, as: 'cart'),
++    ]
++    public function testAddItemWithFileCustomOption(
++        string $product,
++        array $customOptions,
++        array $expectedCustomOptions = [],
++        array $expectFilenames = []
++    ): void {
++        $this->_markTestAsRestOnly();
++        $fixtures = DataFixtureStorageManager::getStorage();
++        $product = $fixtures->get($product);
++        $cart = $fixtures->get('cart');
++
++        $item = $this->addProductToCart((int)$cart->getId(), $product->getSku(), [
++            'product_option' => [
++                'extension_attributes' => [
++                    'custom_options' => $this->prepareCustomOptions($product->getOptions(), $customOptions)
++                ]
++            ]
++        ]);
++        $this->assertNotEmpty($item);
++        $optionsIds = [];
++        foreach ($product->getOptions() as $option) {
++            $optionsIds[$option->getTitle()] = $option->getOptionId();
++        }
++        $this->assertEqualsCanonicalizing(
++            array_map(fn ($option) => $optionsIds[$option] ?? $option, $expectedCustomOptions),
++            array_column($item['product_option']['extension_attributes']['custom_options'] ?? [], 'option_id')
++        );
++        $fileSystem = $this->objectManager->get(\Magento\Framework\Filesystem::class);
++        $directory = $fileSystem->getDirectoryRead(\Magento\Framework\App\Filesystem\DirectoryList::MEDIA);
++        foreach ($expectFilenames as $expectFilename) {
++            $this->assertTrue($directory->isExist($expectFilename));
++        }
++    }
++
++    #[
++        DataProvider('addItemValidationWithFileCustomOptionDataProvider'),
++        DataFixture(
++            ProductFixture::class,
++            [
++                'options' => [
++                    [
++                        'type' => ProductCustomOptionInterface::OPTION_TYPE_FILE,
++                        'title' => 'file_opt',
++                        'file_extension' => 'png, jpg, gif',
++                        'image_size_x' => 300,
++                        'image_size_y' => 300,
++                    ],
++                    [
++                        'type' => ProductCustomOptionInterface::OPTION_TYPE_FIELD,
++                        'title' => 'field_opt',
++                        'is_require' => false,
++                    ]
++                ]
++            ],
++            as: 'product1'
++        ),
++        DataFixture(
++            ProductFixture::class,
++            [
++                'options' => [
++                    [
++                        'type' => ProductCustomOptionInterface::OPTION_TYPE_FIELD,
++                        'title' => 'field_opt',
++                        'is_require' => false,
++                    ]
++                ]
++            ],
++            as: 'product2'
++        ),
++        DataFixture(ProductFixture::class, as: 'product3'),
++        DataFixture(GuestCartFixture::class, as: 'cart'),
++    ]
++    public function testAddItemValidationWithFileCustomOption(
++        string $product,
++        array $customOptions,
++        string $expectedException
++    ): void {
++        $this->_markTestAsRestOnly();
++        $fixtures = DataFixtureStorageManager::getStorage();
++        $product = $fixtures->get($product);
++        $cart = $fixtures->get('cart');
++        $actualException = '';
++        try {
++            $this->addProductToCart((int)$cart->getId(), $product->getSku(), [
++                'product_option' => [
++                    'extension_attributes' => [
++                        'custom_options' => $this->prepareCustomOptions($product->getOptions(), $customOptions)
++                    ]
++                ]
++            ]);
++        } catch (\Throwable $exception) {
++            $actualException = $exception->getMessage();
++            $json = json_decode($actualException, true);
++            if (json_last_error() === JSON_ERROR_NONE && isset($json['message'], $json['parameters'])) {
++                $actualException = (string) (new Phrase($json['message'], $json['parameters']));
++            }
++        }
++
++        $this->assertStringContainsString(
++            $expectedException,
++            $actualException,
++            'Failed asserting that exception with message: ' . $expectedException . ' was thrown.'
++        );
++        $fileSystem = $this->objectManager->get(\Magento\Framework\Filesystem::class);
++        $directory = $fileSystem->getDirectoryRead(\Magento\Framework\App\Filesystem\DirectoryList::MEDIA);
++        foreach ($customOptions as $customOption) {
++            if (!empty($customOption['extension_attributes']['file_info'])) {
++                $fileInfo = $customOption['extension_attributes']['file_info'];
++                $filename = $fileInfo['name'];
++                $path = 'custom_options/quote/' . $filename[0] . '/' . $filename[1] . '/' . $filename;
++                $this->assertFalse($directory->isExist($path), 'File ' . $filename . ' should not exist.');
++            }
++        }
++    }
++
++    public static function addItemWithFileCustomOptionDataProvider(): array
++    {
++        return [
++            'required file option with valid image' => [
++                'product1',
++                [
++                    [
++                        'option_id' => 'file_opt',
++                        'option_value' => 'this value should not matter',
++                        'extension_attributes' => [
++                            'file_info' => [
++                                'base64_encoded_data' => [100, 100, 'image/jpeg'],
++                                'type' => 'image/jpeg',
++                                'name' => 'valid_file1.jpg'
++                            ]
++                        ]
++                    ]
++                ],
++                ['file_opt'],
++                ['custom_options/quote/v/a/valid_file1.jpg']
++            ],
++            'optional file option missing extension_attributes' => [
++                'product2',
++                [
++                    [
++                        'option_id' => 'file_opt',
++                        'option_value' => 'this value should not matter',
++                    ]
++                ],
++            ],
++            'optional file option with file_info NULL' => [
++                'product2',
++                [
++                    [
++                        'option_id' => 'file_opt',
++                        'option_value' => 'this value should not matter',
++                        'extension_attributes' => [
++                            'file_info' => null
++                        ]
++                    ]
++                ],
++            ],
++        ];
++    }
++
++    /**
++     * @return array[]
++     * @SuppressWarnings("PHPMD.ExcessiveMethodLength")
++     */
++    public static function addItemValidationWithFileCustomOptionDataProvider(): array
++    {
++        return [
++            'file_info is null' => [
++                'product1',
++                [
++                    [
++                        'option_id' => 'file_opt',
++                        'option_value' => 'file',
++                        'extension_attributes' => [
++                            'file_info' => null
++                        ]
++                    ]
++                ],
++                'The product\'s required option(s) weren\'t entered. Make sure the options are entered and try again.'
++            ],
++            'invalid extension' => [
++                'product1',
++                [
++                    [
++                        'option_id' => 'file_opt',
++                        'option_value' => 'file',
++                        'extension_attributes' => [
++                            'file_info' => [
++                                'base64_encoded_data' => [100, 100, 'image/jpeg'],
++                                'type' => 'image/jpeg',
++                                'name' => 'invalid_file1.html'
++                            ]
++                        ]
++                    ]
++                ],
++                'The file \'invalid_file1.html\' for \'file_opt\' has an invalid extension.'
++            ],
++            'invalid file name' => [
++                'product1',
++                [
++                    [
++                        'option_id' => 'file_opt',
++                        'option_value' => 'file',
++                        'extension_attributes' => [
++                            'file_info' => [
++                                'base64_encoded_data' => [100, 100, 'image/jpeg'],
++                                'type' => 'image/jpeg',
++                                'name' => 'path/invalid_file2.jpeg'
++                            ]
++                        ]
++                    ]
++                ],
++                'Provided image name contains forbidden characters.'
++            ],
++            'image is too big' => [
++                'product1',
++                [
++                    [
++                        'option_id' => 'file_opt',
++                        'option_value' => 'file',
++                        'extension_attributes' => [
++                            'file_info' => [
++                                'base64_encoded_data' => [1000, 100, 'image/jpeg'],
++                                'type' => 'image/jpeg',
++                                'name' => 'invalid_file3.jpg'
++                            ]
++                        ]
++                    ]
++                ],
++                'The maximum allowed image size for \'file_opt\' is 300x300 px.'
++            ],
++            'option_id provided is not a file' => [
++                'product2',
++                [
++                    [
++                        'option_id' => 'field_opt',
++                        'option_value' => 'file',
++                        'extension_attributes' => [
++                            'file_info' => [
++                                'base64_encoded_data' => [100, 100, 'image/jpeg'],
++                                'type' => 'image/jpeg',
++                                'name' => 'valid_file2.jpeg'
++                            ]
++                        ]
++                    ]
++                ],
++                // no exception will be thrown and the file will not be saved
++                ''
++            ],
++            'option_id provided does not exist' => [
++                'product3',
++                [
++                    [
++                        'option_id' => '1',
++                        'option_value' => 'test',
++                        'extension_attributes' => [
++                            'file_info' => [
++                                'base64_encoded_data' => [100, 100, 'image/jpeg'],
++                                'type' => 'image/gif',
++                                'name' => 'invalid_file5.html'
++                            ]
++                        ]
++                    ]
++                ],
++                'No such entity with option_id = 1'
++            ]
++        ];
++    }
++
++    private static function generateImage($width, $height, $type): string
++    {
++        ob_start();
++        $image = imagecreatetruecolor($width, $height);
++        switch ($type) {
++            case 'image/jpeg':
++                imagejpeg($image);
++                break;
++            case 'image/png':
++                imagepng($image);
++                break;
++            case 'image/gif':
++                imagegif($image);
++                break;
++            default:
++                throw new \InvalidArgumentException('Unsupported image type');
++        }
++        $content = base64_encode(ob_get_clean());
++        imagedestroy($image);
++        return $content;
++    }
++
++    private function addProductToCart(int $cartId, string $sku, array $data): array
++    {
++        $maskedQuoteId = $this->objectManager->get(QuoteIdToMaskedQuoteIdInterface::class)->execute($cartId);
++        $serviceInfoForAddingProduct = [
++            'rest' => [
++                'resourcePath' => self::RESOURCE_PATH . $maskedQuoteId . '/items',
++                'httpMethod' => Request::HTTP_METHOD_POST,
++            ]
++        ];
++
++        $requestData = [
++            'cartItem' => [
++                'quote_id' => $maskedQuoteId,
++                'sku' => $sku,
++                'qty' => 1,
++                ...$data
++            ]
++        ];
++
++        return $this->_webApiCall($serviceInfoForAddingProduct, $requestData);
++    }
++
++    private static function prepareCustomOptions(array $productOptions, array $customOptions): array
++    {
++        $optionsIds = [];
++        foreach ($productOptions as $option) {
++            $optionsIds[$option->getTitle()] = $option->getOptionId();
++        }
++        $result = [];
++        foreach ($customOptions as $customOption) {
++            if (isset($optionsIds[$customOption['option_id']])) {
++                $customOption['option_id'] = $optionsIds[$customOption['option_id']];
++            }
++            if (is_array($customOption['extension_attributes']['file_info']['base64_encoded_data'] ?? null)) {
++                $customOption['extension_attributes']['file_info']['base64_encoded_data'] = self::generateImage(
++                    ...$customOption['extension_attributes']['file_info']['base64_encoded_data']
++                );
++            }
++            $result[] = $customOption;
++        }
++        return $result;
++    }
++
+     /**
+      * Update product stock
+      *
+diff --git a/vendor/magento/framework/Api/ImageContentUploaderInterface.php b/vendor/magento/framework/Api/ImageContentUploaderInterface.php
+new file mode 100644
+index 000000000000..c17f5c87fbef
+--- /dev/null
++++ b/vendor/magento/framework/Api/ImageContentUploaderInterface.php
+@@ -0,0 +1,58 @@
++<?php
++/**
++ * Copyright 2025 Adobe
++ * All Rights Reserved.
++ */
++
++declare(strict_types=1);
++
++namespace Magento\Framework\Api;
++
++use Magento\Framework\Api\Data\ImageContentInterface;
++use Magento\Framework\Exception\FileSystemException;
++use Magento\Framework\Exception\LocalizedException;
++use Magento\Framework\Filesystem\Directory\WriteInterface;
++
++interface ImageContentUploaderInterface extends ImageProcessorInterface
++{
++    public const CASE_SENSITIVE = 1;
++    public const PATH_DISPERSION = 2;
++    public const RENAME_IF_EXIST = 4;
++
++    /**
++     * Move image content to a temp directory.
++     *
++     * @param ImageContentInterface $imageContent
++     * @param bool $validate
++     * @return string
++     * @throws FileSystemException
++     * @throws LocalizedException
++     */
++    public function saveToTmpDir(
++        ImageContentInterface $imageContent,
++        bool $validate = true
++    ): string;
++
++    /**
++     * Move image content from temp to the specified directory.
++     *
++     * @param ImageContentInterface $imageContent
++     * @param string $tmpFileName
++     * @param WriteInterface $destinationDirectory
++     * @param string|null $destinationPath
++     * @param string|null $fileName
++     * @param int $flags Flags is a bitmask that controls the operations that can be performed on the file.
++     * The default value is 0 meaning self::CASE_SENSITIVE | self::PATH_DISPERSION | self::RENAME_IF_EXIST.
++     * @return string|null
++     * @throws FileSystemException
++     * @throws LocalizedException
++     */
++    public function moveFromTmpDir(
++        ImageContentInterface $imageContent,
++        string $tmpFileName,
++        WriteInterface $destinationDirectory,
++        ?string $destinationPath = null,
++        ?string $fileName = null,
++        int $flags = 0
++    ): ?string;
++}
+diff --git a/vendor/magento/framework/Api/ImageProcessor.php b/vendor/magento/framework/Api/ImageProcessor.php
+index e4b2cb35e128..35504e1b2489 100644
+--- a/vendor/magento/framework/Api/ImageProcessor.php
++++ b/vendor/magento/framework/Api/ImageProcessor.php
+@@ -1,7 +1,7 @@
+ <?php
+ /**
+- * Copyright © Magento, Inc. All rights reserved.
+- * See COPYING.txt for license details.
++ * Copyright 2015 Adobe
++ * All Rights Reserved.
+  */
+ 
+ namespace Magento\Framework\Api;
+@@ -10,12 +10,13 @@
+ use Magento\Framework\App\Filesystem\DirectoryList;
+ use Magento\Framework\Exception\InputException;
+ use Magento\Framework\Filesystem;
++use Magento\Framework\Filesystem\Directory\WriteInterface;
+ use Magento\Framework\Phrase;
+ 
+ /**
+  * @SuppressWarnings(PHPMD.CouplingBetweenObjects)
+  */
+-class ImageProcessor implements ImageProcessorInterface
++class ImageProcessor implements ImageProcessorInterface, ImageContentUploaderInterface
+ {
+     /**
+      * @var array
+@@ -135,7 +136,30 @@ public function save(
+      */
+     public function processImageContent($entityType, $imageContent)
+     {
+-        if (!$this->contentValidator->isValid($imageContent)) {
++        $tmpFileName = $this->saveToTmpDir($imageContent);
++
++        try {
++            return $this->moveFromTmpDir(
++                $imageContent,
++                $tmpFileName,
++                $this->mediaDirectory,
++                (string) $entityType,
++            );
++        } catch (\Exception $e) {
++            $this->logger->critical($e);
++        }
++
++        return '';
++    }
++
++    /**
++     * @inheritDoc
++     */
++    public function saveToTmpDir(
++        ImageContentInterface $imageContent,
++        bool $validate = true
++    ): string {
++        if ($validate && !$this->contentValidator->isValid($imageContent)) {
+             throw new InputException(new Phrase('The image content is invalid. Verify the content and try again.'));
+         }
+ 
+@@ -147,21 +171,33 @@ public function processImageContent($entityType, $imageContent)
+         $tmpFileName = substr(md5(rand()), 0, 7) . '.' . $fileName;
+         $tmpDirectory->writeFile($tmpFileName, $fileContent);
+ 
+-        $fileAttributes = [
+-            'tmp_name' => $tmpDirectory->getAbsolutePath() . $tmpFileName,
+-            'name' => $imageContent->getName()
+-        ];
++        return $tmpFileName;
++    }
+ 
+-        try {
+-            $this->uploader->processFileAttributes($fileAttributes);
+-            $this->uploader->setFilesDispersion(true);
+-            $this->uploader->setFilenamesCaseSensitivity(false);
+-            $this->uploader->setAllowRenameFiles(true);
+-            $destinationFolder = $entityType;
+-            $this->uploader->save($this->mediaDirectory->getAbsolutePath($destinationFolder), $fileName);
+-        } catch (\Exception $e) {
+-            $this->logger->critical($e);
+-        }
++    /**
++     * @inheritDoc
++     */
++    public function moveFromTmpDir(
++        ImageContentInterface $imageContent,
++        string $tmpFileName,
++        WriteInterface $destinationDirectory,
++        ?string $destinationPath = null,
++        ?string $fileName = null,
++        int $flags = 0
++    ): ?string {
++        $flags = $flags ?: (self::CASE_SENSITIVE | self::PATH_DISPERSION | self::RENAME_IF_EXIST);
++        $fileName = $fileName ?? $this->getFileName($imageContent);
++        $tmpDirectory = $this->filesystem->getDirectoryWrite(DirectoryList::SYS_TMP);
++        $this->uploader->processFileAttributes([
++            'tmp_name' => $tmpDirectory->getAbsolutePath() . $tmpFileName,
++            'name' => $fileName
++        ]);
++        $this->uploader->setFilesDispersion((bool)($flags & self::PATH_DISPERSION));
++        // setFilenamesCaseSensitivity is actually setting whether the filenames are case-insensitive,
++        // meaning that passing TRUE makes the filenames case-insensitive and vice versa.
++        $this->uploader->setFilenamesCaseSensitivity(!($flags & self::CASE_SENSITIVE));
++        $this->uploader->setAllowRenameFiles((bool)($flags & self::RENAME_IF_EXIST));
++        $this->uploader->save($this->mediaDirectory->getAbsolutePath($destinationPath), $fileName);
+         return $this->uploader->getUploadedFileName();
+     }
+ 
